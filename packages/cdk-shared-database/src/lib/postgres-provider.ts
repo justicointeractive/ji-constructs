@@ -65,27 +65,48 @@ export async function createDatabase(client: Client, props: DbEventProps) {
     await executeStatements(client, finallyStatements);
   }
 
+  const pg = await import('pg');
+
+  const client2 = new pg.Client({
+    ...sharedCredentials,
+    user: sharedCredentials?.username,
+    database: credentials.username,
+  });
+
+  await client2.connect();
+
   if (templateDatabaseInstanceName) {
-    const pg = await import('pg');
-
-    const client2 = new pg.Client({
-      ...sharedCredentials,
-      user: sharedCredentials?.username,
-      database: credentials.username,
-    });
-
-    await client2.connect();
+    // a membership that was there before stays: since PostgreSQL 16 nobody on RDS could give back its ADMIN option
+    const { rows } = await client2.query(
+      sql`SELECT pg_has_role($1, 'USAGE') AS "isMember"`,
+      [templateDatabaseInstanceName]
+    );
+    const { isMember } = rows[0];
 
     await executeStatements(client2, [
-      sql`GRANT "${templateDatabaseInstanceName}" TO "${sharedCredentials.username}";`,
+      ...(isMember
+        ? []
+        : [
+            sql`GRANT "${templateDatabaseInstanceName}" TO "${sharedCredentials.username}";`,
+          ]),
       sql`GRANT "${credentials.username}" TO "${sharedCredentials.username}";`,
       sql`REASSIGN OWNED BY "${templateDatabaseInstanceName}" TO "${credentials.username}";`,
-      sql`REVOKE "${templateDatabaseInstanceName}" FROM "${sharedCredentials.username}";`,
+      sql`REVOKE ALL ON SCHEMA public FROM "${templateDatabaseInstanceName}";`,
+      ...(isMember
+        ? []
+        : [
+            sql`REVOKE "${templateDatabaseInstanceName}" FROM "${sharedCredentials.username}";`,
+          ]),
       sql`REVOKE "${credentials.username}" FROM "${sharedCredentials.username}";`,
     ]);
-
-    await client2.end();
   }
+
+  // since PostgreSQL 15 only the owner of the database, the shared user, may create tables in public
+  await executeStatements(client2, [
+    sql`GRANT ALL ON SCHEMA public TO "${credentials.username}";`,
+  ]);
+
+  await client2.end();
 }
 
 export async function deleteDatabase(client: Client, props: DbEventProps) {

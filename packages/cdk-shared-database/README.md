@@ -20,7 +20,7 @@ const db = new SharedDatabaseDatabase(this, 'Db', {
 
 ## Running unit tests
 
-Run `nx test cdk-shared-database` to execute the unit tests via [Jest](https://jestjs.io).
+Run `nx test cdk-shared-database` to execute the unit tests via [Jest](https://jestjs.io). They start PostgreSQL 14, 15 and 16 in Docker.
 
 ## Running lint
 
