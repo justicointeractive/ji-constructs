@@ -126,10 +126,18 @@ export class SharedDatabaseDatabase extends Construct implements IConnectable {
       },
     });
 
+    const securityGroupChildren = () =>
+      this.connections.securityGroups.flatMap((sg) => sg.node.children);
+    const childrenBefore = securityGroupChildren();
     this.connections.allowDefaultPortFrom(onEventHandlerVpc);
+    // only this rule: depending on the whole security group could be a cycle with the rules of other resources
+    const ingressRules = securityGroupChildren().filter(
+      (child) => !childrenBefore.includes(child)
+    );
 
     const onEventHandler = new NodejsFunction(this, 'OnEvent', {
-      timeout: Duration.minutes(1),
+      // longer than it waits for OnEventVpc, shorter than the 15 minutes the provider waits for it
+      timeout: Duration.minutes(10),
       bundling: {
         nodeModules: ['pg'],
       },
@@ -161,7 +169,9 @@ export class SharedDatabaseDatabase extends Construct implements IConnectable {
       databaseInstanceSecret,
       onEventHandlerVpc,
       onEventHandler,
-      dbProvider
+      dbProvider,
+      // CloudFormation then drops the database before it closes the way to it
+      ...ingressRules
     );
   }
 }
