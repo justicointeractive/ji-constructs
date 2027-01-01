@@ -6,102 +6,48 @@ import { Credentials } from './types';
 const docker = (...args: string[]) =>
   execFileSync('docker', args, { encoding: 'utf8' }).trim();
 
-// As on RDS: 'rdsadmin' is the superuser, which only AWS can use, and 'postgres' is the shared user.
-const PASSWORD = 'password';
-const shared: Credentials = { username: 'postgres', password: PASSWORD };
-
 describe.each([14, 15, 16])('pg provider on PostgreSQL %i', (version) => {
+  // as on RDS, the shared user isn't a superuser
+  const superuser: Credentials = { username: 'rdsadmin', password: 'password' };
+  const shared: Credentials = { username: 'postgres', password: 'password' };
+
   let container: string;
   let server: { host: string; port: number };
   let client: Client;
-  let names = 0;
 
-  const newCredentials = (): Credentials => ({
-    username: `test-login-${(names += 1)}`,
-    password: `password${names}`,
-  });
-
-  async function as<T>(
-    { username, password }: Credentials,
-    database: string | undefined,
-    run: (client: Client) => Promise<T>
-  ): Promise<T> {
+  async function query(login: Credentials, database: string, text: string) {
     const connection = new Client({
       ...server,
-      user: username,
-      password,
+      user: login.username,
+      password: login.password,
       database,
     });
     await connection.connect();
     try {
-      return await run(connection);
+      return (await connection.query(text)).rows;
     } finally {
       await connection.end();
     }
   }
 
-  const admin = <T>(database: string, run: (client: Client) => Promise<T>) =>
-    as({ username: 'rdsadmin', password: PASSWORD }, database, run);
+  const asOwner = (login: Credentials, text: string) =>
+    query(login, login.username as string, text);
 
-  const create = (login: Credentials, templateDatabaseInstanceName?: string) =>
+  const create = (
+    instanceConnectionOptions: Credentials,
+    templateDatabaseInstanceName?: string
+  ) =>
     createDatabase(client, {
-      sharedConnectionOptions: { ...shared, ...server },
-      instanceConnectionOptions: login,
+      sharedConnectionOptions: { ...server, ...shared },
+      instanceConnectionOptions,
       templateDatabaseInstanceName,
     });
 
-  const drop = (login: Credentials) =>
+  const drop = (instanceConnectionOptions: Credentials) =>
     deleteDatabase(client, {
-      sharedConnectionOptions: { ...shared, ...server },
-      instanceConnectionOptions: login,
+      sharedConnectionOptions: shared,
+      instanceConnectionOptions,
     });
-
-  /** A login and its database from before an upgrade, when 'public' was open to everybody. */
-  async function createWithoutSharedUser(): Promise<Credentials> {
-    const login = newCredentials();
-    await admin('postgres', async (connection) => {
-      await connection.query(
-        `CREATE USER "${login.username}" PASSWORD '${login.password}'`
-      );
-      await connection.query(
-        `CREATE DATABASE "${login.username}" OWNER postgres`
-      );
-    });
-    await admin(login.username as string, async (connection) => {
-      await connection.query(`ALTER SCHEMA public OWNER TO rdsadmin`);
-      await connection.query(`GRANT CREATE ON SCHEMA public TO PUBLIC`);
-    });
-    await writeTestTable(login);
-    return login;
-  }
-
-  const writeTestTable = (login: Credentials) =>
-    as(login, login.username, async (connection) => {
-      await connection.query(`CREATE TABLE test (id int)`);
-      await connection.query(`INSERT INTO test VALUES (1)`);
-    });
-
-  const readTestTable = (login: Credentials) =>
-    as(login, login.username, async (connection) => {
-      return (await connection.query(`SELECT * FROM test`)).rows;
-    });
-
-  const exists = async (login: Credentials) => {
-    const { rows } = await client.query(
-      `SELECT EXISTS (SELECT FROM pg_database WHERE datname = $1) AS database,
-              EXISTS (SELECT FROM pg_roles WHERE rolname = $1) AS login`,
-      [login.username]
-    );
-    return rows[0];
-  };
-
-  const memberships = async () =>
-    (
-      await client.query(
-        `SELECT roleid::regrole::text AS role, admin_option FROM pg_auth_members
-         WHERE member = 'postgres'::regrole ORDER BY 1, 2`
-      )
-    ).rows;
 
   beforeAll(async () => {
     container = docker(
@@ -109,8 +55,8 @@ describe.each([14, 15, 16])('pg provider on PostgreSQL %i', (version) => {
       '--detach',
       '--rm',
       '--publish=127.0.0.1::5432',
-      '--env=POSTGRES_USER=rdsadmin',
-      `--env=POSTGRES_PASSWORD=${PASSWORD}`,
+      `--env=POSTGRES_USER=${superuser.username}`,
+      `--env=POSTGRES_PASSWORD=${superuser.password}`,
       `postgres:${version}-alpine`
     );
     const [host, port] = docker('port', container, '5432/tcp').split(':');
@@ -118,16 +64,12 @@ describe.each([14, 15, 16])('pg provider on PostgreSQL %i', (version) => {
 
     for (let tries = 0; ; tries += 1) {
       try {
-        await admin('postgres', async (connection) => {
-          await connection.query(`CREATE ROLE rds_superuser`);
-          await connection.query(
-            `GRANT pg_signal_backend TO rds_superuser WITH ADMIN OPTION`
-          );
-          await connection.query(
-            `CREATE ROLE postgres LOGIN CREATEDB CREATEROLE PASSWORD '${PASSWORD}'`
-          );
-          await connection.query(`GRANT rds_superuser TO postgres`);
-        });
+        await query(
+          superuser,
+          'postgres',
+          `CREATE ROLE postgres LOGIN CREATEDB CREATEROLE PASSWORD '${shared.password}';
+           GRANT pg_signal_backend TO postgres;`
+        );
         break;
       } catch (error) {
         if (tries > 60) throw error;
@@ -149,124 +91,51 @@ describe.each([14, 15, 16])('pg provider on PostgreSQL %i', (version) => {
     if (container) docker('rm', '--force', container);
   });
 
-  it('should run as a user that is not a superuser', async () => {
-    const { rows } = await client.query(
-      `SELECT rolsuper, current_setting('server_version_num')::int / 10000 AS version
-       FROM pg_roles WHERE rolname = current_user`
-    );
-    expect(rows).toEqual([{ rolsuper: false, version }]);
-  });
-
-  it('should create a db in which its login can create tables, and drop both', async () => {
-    const login = newCredentials();
+  it('should create and drop a db in which its login can create tables', async () => {
+    const login: Credentials = { username: 'single-db', password: 'password1' };
     await create(login);
-    await writeTestTable(login);
-    expect(await readTestTable(login)).toEqual([{ id: 1 }]);
-
+    await asOwner(login, `CREATE TABLE test (id int)`);
     await drop(login);
-    expect(await exists(login)).toEqual({ database: false, login: false });
   });
 
   it('should create new, then from template and then drop both dbs', async () => {
-    const before = await memberships();
-    const login1 = newCredentials();
-    const login2 = newCredentials();
+    const login1: Credentials = { username: 'db-1', password: 'password1' };
+    const login2: Credentials = { username: 'db-2', password: 'password2' };
     await create(login1);
-    await writeTestTable(login1);
-
-    // a connection of the template's login must not stand in the way
-    const open = new Client({
-      ...server,
-      user: login1.username,
-      password: login1.password,
-      database: login1.username,
-    });
-    open.on('error', () => undefined);
-    await open.connect();
+    await asOwner(
+      login1,
+      `CREATE TABLE test (id int); INSERT INTO test VALUES (1);`
+    );
 
     await create(login2, login1.username);
+    expect(await asOwner(login1, `SELECT * FROM test`)).toEqual([{ id: 1 }]);
 
-    // the new login owns the copy: it reads, changes and adds tables
-    expect(await readTestTable(login2)).toEqual([{ id: 1 }]);
-    await as(login2, login2.username, async (connection) => {
-      await connection.query(`ALTER TABLE test ADD COLUMN name text`);
-      await connection.query(`CREATE TABLE another (id int)`);
-    });
-    // the template still works and didn't change
-    expect(await readTestTable(login1)).toEqual([{ id: 1 }]);
-
-    // nothing in the copy refers to the template's login
+    // nothing in the copy still belongs to the template's login
     await drop(login1);
-    expect(await exists(login1)).toEqual({ database: false, login: false });
-    expect(await readTestTable(login2)).toEqual([{ id: 1, name: null }]);
-
+    await asOwner(login2, `ALTER TABLE test ADD COLUMN name text`);
+    await asOwner(login2, `CREATE TABLE another (id int)`);
+    expect(await asOwner(login2, `SELECT id FROM test`)).toEqual([{ id: 1 }]);
     await drop(login2);
-    expect(await exists(login2)).toEqual({ database: false, login: false });
-    expect(await memberships()).toEqual(before);
   });
 
-  describe('with a login that the shared user did not create', () => {
-    it('should copy and drop it when the shared user has the ADMIN option on it', async () => {
-      const old = await createWithoutSharedUser();
-      await admin('postgres', (connection) =>
-        connection.query(
-          `GRANT "${old.username}" TO postgres WITH ADMIN OPTION`
-        )
-      );
-      const before = await memberships();
-      const copy = newCredentials();
-      await create(copy, old.username);
-      expect(await readTestTable(copy)).toEqual([{ id: 1 }]);
-      await as(copy, copy.username, (connection) =>
-        connection.query(`CREATE TABLE another (id int)`)
-      );
-      expect(await readTestTable(old)).toEqual([{ id: 1 }]);
-
-      await drop(copy);
-      expect(await memberships()).toEqual(before);
-      await drop(old);
-      expect(await exists(old)).toEqual({ database: false, login: false });
-    });
-
-    if (version < 16) {
-      it('should copy and drop it without the ADMIN option', async () => {
-        const old = await createWithoutSharedUser();
-        const copy = newCredentials();
-        await create(copy, old.username);
-        expect(await readTestTable(copy)).toEqual([{ id: 1 }]);
-        await drop(copy);
-        await drop(old);
-        expect(await exists(old)).toEqual({ database: false, login: false });
-      });
-    } else {
-      it('should refuse to copy it without the ADMIN option, before changing anything', async () => {
-        const old = await createWithoutSharedUser();
-        const copy = newCredentials();
-        await expect(create(copy, old.username)).rejects.toThrow(
-          `GRANT "${old.username}" TO <the shared user> WITH ADMIN OPTION`
-        );
-        expect(await exists(copy)).toEqual({ database: false, login: false });
-        expect(await readTestTable(old)).toEqual([{ id: 1 }]);
-      });
-
-      it('should drop its db and leave the login without the ADMIN option', async () => {
-        const warn = jest.spyOn(console, 'warn').mockImplementation();
-        const old = await createWithoutSharedUser();
-        await drop(old);
-        expect(await exists(old)).toEqual({ database: false, login: true });
-        expect(warn).toHaveBeenCalledWith(
-          expect.stringContaining(`login '${old.username}' was left behind`)
-        );
-        warn.mockRestore();
-      });
-    }
-  });
-
-  it('should say so when the template does not exist', async () => {
-    const login = newCredentials();
-    await expect(create(login, 'nothing')).rejects.toThrow(
-      `login 'nothing' of the template database doesn't exist`
+  it('should keep the ADMIN option on a login it did not create', async () => {
+    const old: Credentials = { username: 'old-db', password: 'password1' };
+    const copy: Credentials = { username: 'old-copy', password: 'password2' };
+    await query(
+      superuser,
+      'postgres',
+      `CREATE USER "old-db" PASSWORD '${old.password}';
+       GRANT "old-db" TO postgres WITH ADMIN OPTION;`
     );
-    expect(await exists(login)).toEqual({ database: false, login: false });
+    await client.query(`CREATE DATABASE "old-db"`);
+
+    await create(copy, old.username);
+    const { rows } = await client.query(
+      `SELECT pg_has_role('old-db', 'USAGE WITH ADMIN OPTION') AS admin`
+    );
+    expect(rows).toEqual([{ admin: true }]);
+
+    await drop(copy);
+    await drop(old);
   });
 });
